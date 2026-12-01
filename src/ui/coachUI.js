@@ -5,6 +5,11 @@ import {
     submitCoachFeedback,
     saveLocalRecommendation,
     loadLocalRecommendation,
+    fetchCoachPlan,
+    addToCoachPlan,
+    removeFromCoachPlan,
+    setCoachPlanStatus,
+    countPracticedSessions,
 } from '../services/coachService.js';
 
 const CHECK_IN_KEY = 'yogaCoachCheckInToday';
@@ -157,7 +162,20 @@ function renderRecommendation(container, payload) {
         const open = el('button', 'coach-session__open', 'Open class');
         open.type = 'button';
         open.addEventListener('click', () => openCourse(String(session.course_id)));
-        card.append(open);
+        const add = el('button', 'coach-session__add', 'Add to my plan');
+        add.type = 'button';
+        add.addEventListener('click', async () => {
+            add.disabled = true;
+            try {
+                await addToCoachPlan(session);
+                add.textContent = 'Added to plan';
+                window.dispatchEvent(new Event('yoga:coach-plan-changed'));
+            } catch (error) {
+                add.disabled = false;
+                add.textContent = error?.message || 'Could not add';
+            }
+        });
+        card.append(open, add);
         list.append(card);
     }
     container.append(list);
@@ -223,4 +241,76 @@ export function setupCoachUI() {
     window.addEventListener('yoga:verified-session', () => {
         if (window.currentUserId && !dismissedToday()) card.hidden = false;
     });
+}
+
+async function renderPlanSection() {
+    const host = byId('coachPlanCard');
+    if (!host) return;
+    const card = el('section', 'coach-plan');
+    card.setAttribute('aria-label', 'My coach plan');
+    host.replaceChildren(card);
+
+    const plan = await fetchCoachPlan();
+    if (!plan.length) {
+        card.hidden = true;
+        return;
+    }
+    card.hidden = false;
+
+    card.append(el('h3', 'coach-card__title', 'My Coach Plan'));
+
+    const practiced = countPracticedSessions(plan, window.completionHistory || window.fetchServerHistory?.cache || []);
+    const recommendedTotal = plan.length;
+    card.append(el('p', 'coach-plan__progress', `Practiced ${practiced} of ${recommendedTotal} recommended sessions`));
+
+    const list = el('div', 'coach-plan__sessions');
+    for (const item of plan) {
+        const row = el('div', 'coach-plan__session');
+        if (item.status === 'completed') row.classList.add('coach-plan__session--done');
+        row.append(el('div', 'coach-session__title', item.title || `Class ${item.course_id}`));
+        if (item.reason) row.append(el('p', 'coach-session__reason', item.reason));
+        if (item.modification_tip) row.append(el('p', 'coach-session__tip', `Tip: ${item.modification_tip}`));
+        const actions = el('div', 'coach-plan__actions');
+        const open = el('button', 'coach-session__open', 'Open class');
+        open.type = 'button';
+        open.addEventListener('click', () => openCourse(String(item.course_id)));
+        actions.append(open);
+        if (item.status !== 'completed') {
+            const done = el('button', 'coach-session__add', 'Mark complete');
+            done.type = 'button';
+            done.addEventListener('click', async () => {
+                done.disabled = true;
+                try {
+                    await setCoachPlanStatus(item.id, 'completed');
+                    void renderPlanSection();
+                } catch {
+                    done.disabled = false;
+                }
+            });
+            actions.append(done);
+        }
+        const remove = el('button', 'coach-card__dismiss', 'Remove');
+        remove.type = 'button';
+        remove.addEventListener('click', async () => {
+            remove.disabled = true;
+            try {
+                await removeFromCoachPlan(item.id);
+                void renderPlanSection();
+            } catch {
+                remove.disabled = false;
+            }
+        });
+        actions.append(remove);
+        row.append(actions);
+        list.append(row);
+    }
+    card.append(list);
+}
+
+export function setupCoachPlanUI() {
+    if (!byId('coachPlanCard')) return;
+    window.addEventListener('yoga:coach-plan-changed', () => void renderPlanSection());
+    window.addEventListener('yoga:verified-session', () => void renderPlanSection());
+    window.addEventListener('focus', () => void renderPlanSection());
+    void renderPlanSection();
 }

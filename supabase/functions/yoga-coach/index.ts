@@ -16,6 +16,7 @@ const GEMINI_MODEL = "gemini-2.5-flash";
 const GROQ_MODEL = "llama-3.3-70b-versatile";
 const AI_TIMEOUT_MS = 8_000;
 const MAX_CATALOG_ITEMS = 120;
+const DAILY_AI_LIMIT = 10;
 
 const SYSTEM_PROMPT = `You are an adaptive, supportive Yoga Coach. Your job is to recommend 1 to 3 existing yoga classes from the provided catalog based on the user's profile, injury history, recent practice logs, and today's check-in (energy, soreness, focus).
 Rules:
@@ -87,6 +88,35 @@ async function fetchCatalog(supabase: ReturnType<typeof createClient>): Promise<
   }));
 }
 
+async function countTodaysRecommendations(supabase: ReturnType<typeof createClient>, userId: string): Promise<number> {
+  const since = new Date();
+  since.setUTCHours(0, 0, 0, 0);
+  const { count, error } = await supabase
+    .from("coach_recommendations")
+    .select("id", { count: "exact", head: true })
+    .eq("user_id", userId)
+    .gte("created_at", since.toISOString());
+  if (error) {
+    console.warn("[yoga-coach] Daily count failed, allowing AI:", error.message);
+    return 0;
+  }
+  return count ?? 0;
+}
+
+async function fetchActivePlan(supabase: ReturnType<typeof createClient>, userId: string) {
+  const { data, error } = await supabase
+    .from("coach_plans")
+    .select("course_id, title, status, created_at")
+    .eq("user_id", userId)
+    .order("created_at", { ascending: true })
+    .limit(20);
+  if (error) {
+    console.warn("[yoga-coach] Plan fetch failed:", error.message);
+    return null;
+  }
+  return data || [];
+}
+
 async function fetchRecentHistory(supabase: ReturnType<typeof createClient>, userId: string) {
   const { data, error } = await supabase
     .from("sequence_completions")
@@ -109,11 +139,20 @@ async function fetchRecentRatings(supabase: ReturnType<typeof createClient>, use
   return fetchRecentHistory(supabase, userId);
 }
 
+function buildPlanSection(plan: Array<{ course_id: string; title: string; status: string }> | null): string {
+  if (!plan || !plan.length) return "MY COACH PLAN\n- (no active plan)";
+  const lines = plan.map((p) => `- id=${p.course_id} | ${p.title} | ${p.status === "completed" ? "completed" : "in progress"}`);
+  return `MY COACH PLAN (classes the user enrolled in from earlier suggestions)
+${lines.join("\n")}
+When recommending: prefer courses NOT already in this plan; if a plan course fits today's check-in, you may suggest continuing it; otherwise suggest the next step that builds on it.`;
+}
+
 function buildUserPrompt(
   checkIn: CheckIn,
   coachProfile: CoachRequest["coachProfile"],
   catalog: CatalogItem[],
   history: Awaited<ReturnType<typeof fetchRecentHistory>>,
+  plan: Array<{ course_id: string; title: string; status: string }> | null = null,
 ): string {
   const catalogList = catalog
     .map((c) => `- id=${c.course_id} | ${c.title} | ${c.minutes ?? "?"} min | intensity: ${c.intensity ?? "?"} | focus: ${c.theme ?? "?"}`)
@@ -135,6 +174,8 @@ TODAY'S CHECK-IN
 Energy: ${checkIn?.energy || "not reported"}
 Soreness: ${checkIn?.soreness || "none reported"}
 Focus: ${checkIn?.focus || "not reported"}
+
+${buildPlanSection(plan)}
 
 AVAILABLE CATALOG (${catalog.length} classes — recommend ONLY from these ids)
 ${catalogList}`;
@@ -222,14 +263,18 @@ async function callGroq(prompt: string, validIds: string[]) {
   return parsed;
 }
 
-function pickDeterministic(catalog: CatalogItem[], checkIn: CheckIn): { coach_message: string; recommended_sessions: Array<Record<string, unknown>> } {
+function pickDeterministic(catalog: CatalogItem[], checkIn: CheckIn, plan: Array<{ course_id: string; title: string; status: string }> | null = null): { coach_message: string; recommended_sessions: Array<Record<string, unknown>> } {
   const lowEnergy = /low|exhaust|tired/i.test(checkIn?.energy || "");
   const sore = checkIn?.soreness && !/^none$/i.test(checkIn.soreness);
   const wanted = (lowEnergy || sore) ? "gentle" : "moderate";
+  const activePlanIds = new Set((plan || []).filter((p) => p.status === "active").map((p) => p.course_id));
   const byFit = [...catalog].sort((a, b) => {
     const aFit = (a.intensity?.toLowerCase().includes(wanted) ? 0 : 1) + (a.minutes && a.minutes > 60 ? 1 : 0);
     const bFit = (b.intensity?.toLowerCase().includes(wanted) ? 0 : 1) + (b.minutes && b.minutes > 60 ? 1 : 0);
-    return aFit - bFit;
+    // Prefer classes not already on the active plan so picks add variety.
+    const aPlan = aFit === bFit && activePlanIds.has(a.course_id) ? 1 : 0;
+    const bPlan = aFit === bFit && activePlanIds.has(b.course_id) ? 1 : 0;
+    return (aFit + aPlan) - (bFit + bPlan);
   });
   const picks = byFit.slice(0, 3).filter(Boolean);
   return {
@@ -291,6 +336,9 @@ async function traceToLangfuse(params: {
   model: string;
   latencyMs: number;
   result: unknown;
+  hasPlan?: boolean;
+  planUsed?: boolean;
+  dailyCapReached?: boolean;
   error?: string;
 }) {
   const publicKey = Deno.env.get("LANGFUSE_PUBLIC_KEY");
@@ -312,6 +360,9 @@ async function traceToLangfuse(params: {
         checkIn: params.checkIn,
         model: params.model,
         latencyMs: params.latencyMs,
+        hasPlan: params.hasPlan,
+        planUsed: params.planUsed,
+        dailyCapReached: params.dailyCapReached,
         error: params.error ?? null,
       },
     });
@@ -358,29 +409,41 @@ Deno.serve(async (req: Request) => {
     const checkIn = body.checkIn || {};
     const coachProfile = body.coachProfile || {};
 
-    const [catalog, history] = await Promise.all([
+    const [catalog, history, plan, todaysCount] = await Promise.all([
       fetchCatalog(supabase),
       fetchRecentHistory(supabase, userId),
+      fetchActivePlan(supabase, userId),
+      countTodaysRecommendations(supabase, userId),
     ]);
     if (!catalog.length) return json({ error: "Course catalog is unavailable" }, 503);
 
-    const prompt = buildUserPrompt(checkIn, coachProfile, catalog, history);
     const validIds = new Set(catalog.map((c) => c.course_id));
+    const capReached = todaysCount >= DAILY_AI_LIMIT;
     const startedAt = Date.now();
+
+    const prompt = capReached
+      ? ""
+      : buildUserPrompt(checkIn, coachProfile, catalog, history, plan);
 
     let model = "";
     let result: { coach_message: string; recommended_sessions: Array<Record<string, unknown>> } | null = null;
     let lastError: string | null = null;
 
-    try {
-      result = validateRecommendations(await callGemini(prompt, [...validIds]), validIds, catalog, checkIn);
-      model = "gemini";
-    } catch (err) {
-      lastError = String(err?.message || err);
-      console.warn("[yoga-coach] Gemini failed:", lastError);
+    if (capReached) {
+      console.log(`[yoga-coach] Daily AI cap reached for user (${todaysCount}/${DAILY_AI_LIMIT}); using deterministic picks`);
     }
 
-    if (!result) {
+    if (!capReached) {
+      try {
+        result = validateRecommendations(await callGemini(prompt, [...validIds]), validIds, catalog, checkIn);
+        model = "gemini";
+      } catch (err) {
+        lastError = String(err?.message || err);
+        console.warn("[yoga-coach] Gemini failed:", lastError);
+      }
+    }
+
+    if (!result && !capReached) {
       try {
         result = validateRecommendations(await callGroq(prompt, validIds), validIds, catalog, checkIn);
         model = "groq";
@@ -391,7 +454,7 @@ Deno.serve(async (req: Request) => {
     }
 
     if (!result) {
-      result = pickDeterministic(catalog, checkIn);
+      result = pickDeterministic(catalog, checkIn, plan);
       model = "fallback";
     }
 
@@ -403,7 +466,10 @@ Deno.serve(async (req: Request) => {
       model,
       latencyMs,
       result,
-      error: model === "fallback" ? lastError : undefined,
+      hasPlan: Array.isArray(plan) && plan.length > 0,
+      planUsed: model === "gemini" || model === "groq",
+      dailyCapReached: capReached,
+      error: lastError,
     });
 
     const { data: saved, error: saveError } = await supabase
@@ -424,6 +490,7 @@ Deno.serve(async (req: Request) => {
       id: saved?.id ?? null,
       traceId,
       model_used: model,
+      cap_reached: capReached,
       coach_message: result.coach_message,
       recommended_sessions: result.recommended_sessions,
     });
